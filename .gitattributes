@@ -1,0 +1,26 @@
+# 强制所有源码、脚本、构建文件统一使用 Linux LF 换行符，
+# 避免在 Windows 编辑后传到 Ubuntu 编译/执行时因 CRLF (\r\n) 报错。
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.dts text eol=lf
+*.dtsi text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+Makefile text eol=lf
+*.mk text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary

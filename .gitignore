@@ -1,0 +1,73 @@
+# === 构建产物与中间目录 ===
+build/
+build-*/
+out/
+dist/
+*.o
+*.a
+*.so
+*.so.*
+*.out
+*.elf
+*.bin
+*.hex
+*.map
+
+# === Linux 内核模块（驱动）编译产物 ===
+*.ko
+*.ko.unsigned
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+*.symvers
+*.order
+Module.symvers
+modules.order
+.tmp_versions/
+.cache.mk
+
+# === CMake 生成文件 ===
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile.cmake
+compile_commands.json
+
+# === 禁止误提交庞大的内核源码树、压缩包与第三方源码 ===
+*.tar
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.tgz
+*.zip
+*.7z
+*.img
+*.sdcard
+*.dtb
+zImage
+uImage
+linux-imx*/
+
+# === 运行时数据库、日志与敏感配置 ===
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.pid
+.env
+*.pem
+*.key
+
+# === 编辑器、IDE 与系统临时文件 ===
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
