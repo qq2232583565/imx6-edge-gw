@@ -28,6 +28,7 @@ endif()
 add_executable(imx6-edge-gw
     app/src/main.cpp
     app/src/core/logger.cpp
+    app/src/core/rule_engine.cpp
     ${HAL_SOURCE}
 )
 
@@ -95,4 +96,16 @@ if(NOT CMAKE_CROSSCOMPILING)
     )
 
     add_test(NAME test_logger COMMAND test_logger)    
+    add_executable(test_rule_engine
+        tests/test_rule_engine.cpp
+        app/src/core/rule_engine.cpp
+    )
+    target_include_directories(test_rule_engine PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
+    )
+    target_compile_options(test_rule_engine PRIVATE
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_rule_engine COMMAND test_rule_engine)
 endif()
