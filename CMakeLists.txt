@@ -27,6 +27,7 @@ endif()
 
 add_executable(imx6-edge-gw
     app/src/main.cpp
+    app/src/core/logger.cpp
     ${HAL_SOURCE}
 )
 
@@ -78,4 +79,20 @@ if(NOT CMAKE_CROSSCOMPILING)
     )
 
     add_test(NAME test_ring_buffer COMMAND test_ring_buffer)
+    add_executable(test_logger
+        tests/test_logger.cpp
+        app/src/core/logger.cpp
+    )
+    target_include_directories(test_logger PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
+    )
+    target_compile_options(test_logger PRIVATE
+        -Wall
+        -Wextra
+    )
+    target_link_libraries(test_logger PRIVATE
+        Threads::Threads
+    )
+
+    add_test(NAME test_logger COMMAND test_logger)    
 endif()
