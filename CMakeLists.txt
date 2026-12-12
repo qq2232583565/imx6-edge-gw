@@ -30,6 +30,7 @@ add_executable(imx6-edge-gw
     app/src/core/logger.cpp
     app/src/core/rule_engine.cpp
     app/src/network/protocol.cpp
+    app/src/network/tcp_client.cpp
     ${HAL_SOURCE}
 )
 
