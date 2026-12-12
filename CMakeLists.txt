@@ -29,6 +29,7 @@ add_executable(imx6-edge-gw
     app/src/main.cpp
     app/src/core/logger.cpp
     app/src/core/rule_engine.cpp
+    app/src/network/protocol.cpp
     ${HAL_SOURCE}
 )
 
@@ -108,4 +109,16 @@ if(NOT CMAKE_CROSSCOMPILING)
         -Wextra
     )
     add_test(NAME test_rule_engine COMMAND test_rule_engine)
+        add_executable(test_protocol
+        tests/test_protocol.cpp
+        app/src/network/protocol.cpp
+    )
+    target_include_directories(test_protocol PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
+    )
+    target_compile_options(test_protocol PRIVATE
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_protocol COMMAND test_protocol)
 endif()
