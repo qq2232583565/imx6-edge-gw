@@ -59,3 +59,23 @@ message(STATUS "  Cross-compiling: ${CMAKE_CROSSCOMPILING}")
 message(STATUS "  CXX Compiler   : ${CMAKE_CXX_COMPILER}")
 message(STATUS "  ENABLE_MOCK    : ${ENABLE_MOCK}")
 message(STATUS "  HAL Backend    : ${HAL_SOURCE}")
+# 仅在宿主机 x86 模式下编译并注册单元测试（方便直接跑 CTest 与 Valgrind）
+if(NOT CMAKE_CROSSCOMPILING)
+    enable_testing()
+
+    add_executable(test_ring_buffer
+        tests/test_ring_buffer.cpp
+    )
+    target_include_directories(test_ring_buffer PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
+    )
+    target_compile_options(test_ring_buffer PRIVATE
+        -Wall
+        -Wextra
+    )
+    target_link_libraries(test_ring_buffer PRIVATE
+        Threads::Threads
+    )
+
+    add_test(NAME test_ring_buffer COMMAND test_ring_buffer)
+endif()
