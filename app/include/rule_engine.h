@@ -14,8 +14,10 @@ struct GatewayConfig {
     uint16_t ps_high_threshold;  // 接近高于该值触发告警（默认 200）
     float accel_delta_threshold_g;  // |合加速度 - 1.0g| 超过该值触发震动告警（默认 0.50g）
     int sample_interval_ms;  // 采样周期（默认 200ms = 5Hz）
-    std::string log_file;    // 日志文件路径（默认 /tmp/imx6-edge-gw.log）
-    std::string log_level;   // DEBUG / INFO / WARN / ERROR
+    std::string log_file;
+    std::string log_level;
+    std::string server_host;  // 北向 TCP 服务端 IP（默认 192.168.5.12）
+    uint16_t server_port;     // 北向 TCP 端口（默认 9000，设为 0 禁用网络）
 
     GatewayConfig()
         : als_low_threshold(80),
@@ -23,7 +25,9 @@ struct GatewayConfig {
           accel_delta_threshold_g(0.50f),
           sample_interval_ms(200),
           log_file("/tmp/imx6-edge-gw.log"),
-          log_level("INFO") {}
+          log_level("INFO"),
+          server_host("192.168.5.12"),
+          server_port(9000) {}
 };
 
 // 从轻量 key=value 配置文件加载参数（允许 # 注释与空行）

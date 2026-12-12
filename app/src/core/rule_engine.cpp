@@ -69,9 +69,18 @@ bool load_gateway_config(const std::string& path, GatewayConfig& cfg) {
         } else if (key == "log_level") {
             cfg.log_level = val;
         }
+    else if (key == "server_host") {
+        cfg.server_host = val;
     }
-    return true;
+    else if (key == "server_port") {
+        int v = std::atoi(val.c_str());
+        if (v >= 0 && v <= 65535) {
+            cfg.server_port = static_cast<uint16_t>(v);
+        }
+    }
 }
+return true;
+}  // namespace gw
 
 RuleEngine::RuleEngine(const GatewayConfig& cfg) : cfg_(cfg), alarm_active_(false), muted_(false) {}
 
