@@ -110,6 +110,17 @@ bool load_gateway_config(const std::string& path, GatewayConfig& cfg) {
             if (v >= 1 && v <= 247) {
                 cfg.modbus_slave_id = v;
             }
+        } else if (key == "watchdog_enabled") {
+            cfg.watchdog_enabled = (val == "1" || val == "true" || val == "yes" || val == "on");
+        } else if (key == "watchdog_timeout_sec") {
+            int v = std::atoi(val.c_str());
+            if (v >= 5 && v <= 120) {
+                cfg.watchdog_timeout_sec = v;
+            }
+        } else if (key == "crash_log_file") {
+            if (!val.empty()) {
+                cfg.crash_log_file = val;
+            }
         }
     }
     return true;

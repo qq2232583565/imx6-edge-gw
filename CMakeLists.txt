@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.10)
 
 project(imx6-edge-gw
-    VERSION 0.4.0
+    VERSION 0.5.0
     LANGUAGES C CXX
 )
 
@@ -60,10 +60,12 @@ add_executable(imx6-edge-gw
     app/src/main.cpp
     app/src/core/logger.cpp
     app/src/core/rule_engine.cpp
+    app/src/core/crash_handler.cpp
     app/src/network/protocol.cpp
     app/src/network/tcp_client.cpp
     app/src/storage/offline_store.cpp
     app/src/collector/modbus_collector.cpp
+    app/src/watchdog/watchdog_guard.cpp
     ${HAL_SOURCE}
 )
 
@@ -72,9 +74,13 @@ target_include_directories(imx6-edge-gw PRIVATE
     ${LIBMODBUS_PREFIX}/include
 )
 
+# -g -funwind-tables -fno-omit-frame-pointer 与 -rdynamic 保证 ARM backtrace + addr2line 精确反解行号
 target_compile_options(imx6-edge-gw PRIVATE
     -Wall
     -Wextra
+    -g
+    -funwind-tables
+    -fno-omit-frame-pointer
 )
 
 target_compile_definitions(imx6-edge-gw PRIVATE
@@ -88,6 +94,7 @@ else()
 endif()
 
 target_link_libraries(imx6-edge-gw PRIVATE
+    -rdynamic
     sqlite3_embed
     ${LIBMODBUS_ARCHIVE}
     Threads::Threads
@@ -134,4 +141,15 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(test_offline_store PRIVATE -Wall -Wextra)
     target_link_libraries(test_offline_store PRIVATE sqlite3_embed Threads::Threads)
     add_test(NAME test_offline_store COMMAND test_offline_store)
+
+    add_executable(test_reliability
+        tests/test_reliability.cpp
+        app/src/core/logger.cpp
+        app/src/core/crash_handler.cpp
+        app/src/watchdog/watchdog_guard.cpp
+    )
+    target_include_directories(test_reliability PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app/include)
+    target_compile_options(test_reliability PRIVATE -Wall -Wextra -g -funwind-tables)
+    target_link_libraries(test_reliability PRIVATE -rdynamic Threads::Threads)
+    add_test(NAME test_reliability COMMAND test_reliability)
 endif()
