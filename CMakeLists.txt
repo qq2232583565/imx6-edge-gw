@@ -11,15 +11,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(CMAKE_CROSSCOMPILING)
     set(DEFAULT_MOCK OFF)
+    set(LIBMODBUS_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libmodbus/install-arm")
 else()
     set(DEFAULT_MOCK ON)
+    set(LIBMODBUS_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libmodbus/install-x86")
 endif()
 
 option(ENABLE_MOCK "Enable x86 mock HAL backend instead of real i.MX6ULL devices" ${DEFAULT_MOCK})
 
 find_package(Threads REQUIRED)
 
-# === 内嵌 SQLite3 Amalgamation 静态库（x86 / ARM 共用，零外部 .so 依赖）===
+# === 内嵌 SQLite3 Amalgamation 静态库 ===
 set(SQLITE3_SRC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite3/sqlite3.c")
 if(NOT EXISTS "${SQLITE3_SRC}")
     message(FATAL_ERROR
@@ -41,6 +43,13 @@ target_link_libraries(sqlite3_embed PUBLIC
     Threads::Threads
 )
 
+# === 交叉编译 libmodbus 静态库 ===
+set(LIBMODBUS_ARCHIVE "${LIBMODBUS_PREFIX}/lib/libmodbus.a")
+if(NOT EXISTS "${LIBMODBUS_ARCHIVE}")
+    message(FATAL_ERROR
+        "Missing ${LIBMODBUS_ARCHIVE}. Please run: bash third_party/build_libmodbus.sh")
+endif()
+
 if(ENABLE_MOCK)
     set(HAL_SOURCE app/src/hal/hal_mock.cpp)
 else()
@@ -54,11 +63,13 @@ add_executable(imx6-edge-gw
     app/src/network/protocol.cpp
     app/src/network/tcp_client.cpp
     app/src/storage/offline_store.cpp
+    app/src/collector/modbus_collector.cpp
     ${HAL_SOURCE}
 )
 
 target_include_directories(imx6-edge-gw PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/app/include
+    ${LIBMODBUS_PREFIX}/include
 )
 
 target_compile_options(imx6-edge-gw PRIVATE
@@ -78,6 +89,7 @@ endif()
 
 target_link_libraries(imx6-edge-gw PRIVATE
     sqlite3_embed
+    ${LIBMODBUS_ARCHIVE}
     Threads::Threads
 )
 
@@ -87,49 +99,30 @@ message(STATUS "  Cross-compiling: ${CMAKE_CROSSCOMPILING}")
 message(STATUS "  CXX Compiler   : ${CMAKE_CXX_COMPILER}")
 message(STATUS "  ENABLE_MOCK    : ${ENABLE_MOCK}")
 message(STATUS "  HAL Backend    : ${HAL_SOURCE}")
+message(STATUS "  libmodbus      : ${LIBMODBUS_ARCHIVE}")
 
-# 仅在宿主机 x86 模式下编译并注册单元测试（方便直接跑 CTest 与 Valgrind）
 if(NOT CMAKE_CROSSCOMPILING)
     enable_testing()
 
-    add_executable(test_ring_buffer
-        tests/test_ring_buffer.cpp
-    )
-    target_include_directories(test_ring_buffer PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
-    )
+    add_executable(test_ring_buffer tests/test_ring_buffer.cpp)
+    target_include_directories(test_ring_buffer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app/include)
     target_compile_options(test_ring_buffer PRIVATE -Wall -Wextra)
     target_link_libraries(test_ring_buffer PRIVATE Threads::Threads)
     add_test(NAME test_ring_buffer COMMAND test_ring_buffer)
 
-    add_executable(test_logger
-        tests/test_logger.cpp
-        app/src/core/logger.cpp
-    )
-    target_include_directories(test_logger PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
-    )
+    add_executable(test_logger tests/test_logger.cpp app/src/core/logger.cpp)
+    target_include_directories(test_logger PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app/include)
     target_compile_options(test_logger PRIVATE -Wall -Wextra)
     target_link_libraries(test_logger PRIVATE Threads::Threads)
     add_test(NAME test_logger COMMAND test_logger)
 
-    add_executable(test_rule_engine
-        tests/test_rule_engine.cpp
-        app/src/core/rule_engine.cpp
-    )
-    target_include_directories(test_rule_engine PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
-    )
+    add_executable(test_rule_engine tests/test_rule_engine.cpp app/src/core/rule_engine.cpp)
+    target_include_directories(test_rule_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app/include)
     target_compile_options(test_rule_engine PRIVATE -Wall -Wextra)
     add_test(NAME test_rule_engine COMMAND test_rule_engine)
 
-    add_executable(test_protocol
-        tests/test_protocol.cpp
-        app/src/network/protocol.cpp
-    )
-    target_include_directories(test_protocol PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
-    )
+    add_executable(test_protocol tests/test_protocol.cpp app/src/network/protocol.cpp)
+    target_include_directories(test_protocol PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app/include)
     target_compile_options(test_protocol PRIVATE -Wall -Wextra)
     add_test(NAME test_protocol COMMAND test_protocol)
 
@@ -137,13 +130,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         tests/test_offline_store.cpp
         app/src/storage/offline_store.cpp
     )
-    target_include_directories(test_offline_store PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/app/include
-    )
+    target_include_directories(test_offline_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app/include)
     target_compile_options(test_offline_store PRIVATE -Wall -Wextra)
-    target_link_libraries(test_offline_store PRIVATE
-        sqlite3_embed
-        Threads::Threads
-    )
+    target_link_libraries(test_offline_store PRIVATE sqlite3_embed Threads::Threads)
     add_test(NAME test_offline_store COMMAND test_offline_store)
 endif()
