@@ -12,6 +12,7 @@
 
 #include "hal.h"
 #include "logger.h"
+#include "modbus_collector.h"
 #include "offline_store.h"
 #include "ring_buffer.h"
 #include "rule_engine.h"
@@ -78,15 +79,15 @@ gw::LogLevel parse_log_level(const std::string& level_str) {
 
 std::string format_telemetry_json(uint64_t rid, const gw::TelemetryFrame& f,
                                   const gw::AlarmDecision& d) {
-    char buf[288];
+    char buf[352];
     std::snprintf(buf, sizeof(buf),
                   "{\"rid\":%llu,\"seq\":%u,\"ts\":%llu,\"mask\":%u,\"als\":%u,\"ps\":%u,"
                   "\"ir\":%u,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"temp\":%.1f,"
-                  "\"alarm\":%d,\"muted\":%d}",
+                  "\"m_temp\":%.1f,\"m_volt\":%.1f,\"alarm\":%d,\"muted\":%d}",
                   static_cast<unsigned long long>(rid), f.seq,
                   static_cast<unsigned long long>(f.timestamp_ms), f.valid_mask, f.als, f.ps, f.ir,
-                  f.accel_x_g, f.accel_y_g, f.accel_z_g, f.temp_c, d.active ? 1 : 0,
-                  d.muted ? 1 : 0);
+                  f.accel_x_g, f.accel_y_g, f.accel_z_g, f.temp_c, f.modbus_temp_c, f.modbus_volt_v,
+                  d.active ? 1 : 0, d.muted ? 1 : 0);
     return std::string(buf);
 }
 
@@ -163,12 +164,11 @@ int main(int argc, char* argv[]) {
     GW_LOG_INFO("starting imx6-edge-gw v%s mode=%s arch=%s", GW_VERSION, build_mode_name(),
                 arch_name());
     GW_LOG_INFO(
-        "config: als_low=%u ps_high=%u accel_delta=%.2fg interval=%dms server=%s:%u db=%s(max=%zu)",
-        cfg.als_low_threshold, cfg.ps_high_threshold, cfg.accel_delta_threshold_g,
-        cfg.sample_interval_ms, cfg.server_host.c_str(), cfg.server_port, cfg.offline_db.c_str(),
-        cfg.offline_max_rows);
+        "config: als_low=%u ps_high=%u plc_temp=%.1fC interval=%dms server=%s:%u modbus=%s(%s:%d)",
+        cfg.als_low_threshold, cfg.ps_high_threshold, cfg.modbus_temp_high_c,
+        cfg.sample_interval_ms, cfg.server_host.c_str(), cfg.server_port, cfg.modbus_mode.c_str(),
+        cfg.modbus_host.c_str(), cfg.modbus_port);
 
-    // 关键：忽略 SIGPIPE，防止服务端突然断开时写 Socket 杀掉整个网关进程
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
@@ -180,7 +180,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 初始化 SQLite3 WAL 离线持久化缓存引擎
     gw::OfflineStore offline_store;
     if (!offline_store.open(cfg.offline_db, cfg.offline_max_rows)) {
         GW_LOG_ERROR("OfflineStore open(%s) failed", cfg.offline_db.c_str());
@@ -191,17 +190,27 @@ int main(int argc, char* argv[]) {
     GW_LOG_INFO("OfflineStore opened: %s (mode=%s, pending=%zu)", cfg.offline_db.c_str(),
                 offline_store.journal_mode().c_str(), offline_store.count());
 
+    // 线程 5：南向 Modbus 独立采集线程（故障隔离，不影响 I2C/SPI）
+    gw::ModbusConfig mb_cfg;
+    mb_cfg.mode = cfg.modbus_mode;
+    mb_cfg.host = cfg.modbus_host;
+    mb_cfg.port = cfg.modbus_port;
+    mb_cfg.rtu_dev = cfg.modbus_rtu_dev;
+    mb_cfg.rtu_baud = cfg.modbus_baud;
+    mb_cfg.slave_id = cfg.modbus_slave_id;
+    mb_cfg.poll_interval_ms = 1000;
+    gw::ModbusCollector modbus_collector(mb_cfg);
+    modbus_collector.start();
+
     gw::RingBuffer<gw::TelemetryFrame> ring_buf(256, true);
     gw::RuleEngine rule_engine(cfg);
     std::mutex alarm_io_mutex;
 
-    // 统一 WAL 发件箱状态：in_flight 记录已发待确认的 (tcp_seq -> sqlite_row_id)
     std::mutex sync_mutex;
     std::unordered_map<uint16_t, int64_t> in_flight;
     std::vector<int64_t> acked_ids;
     uint64_t batch_sent_ms = 0;
 
-    // 远程手动覆盖模式（-1=自动规则控制, 0=强制关, 1=强制开）
     std::atomic<int> remote_led_override(-1);
     std::atomic<int> remote_beep_override(-1);
 
@@ -289,13 +298,11 @@ int main(int argc, char* argv[]) {
         tcp_client->start();
     }
 
-    // 统一续传调度：先删已 ACK 记录；联网且无在途批次时按严格 FIFO 取最多 16 条下发
     auto pump_offline_sync = [&]() {
         if (!tcp_client) {
             return;
         }
 
-        // 1. 将已确认 ACK 的记录批量事务删除
         std::vector<int64_t> to_delete;
         {
             std::lock_guard<std::mutex> lock(sync_mutex);
@@ -305,7 +312,6 @@ int main(int argc, char* argv[]) {
             offline_store.remove_batch(to_delete);
         }
 
-        // 2. 离线状态：清空在途映射，保留未 ACK 记录在 SQLite 中等重连补传
         if (!tcp_client->is_connected()) {
             std::lock_guard<std::mutex> lock(sync_mutex);
             if (!in_flight.empty()) {
@@ -314,7 +320,6 @@ int main(int argc, char* argv[]) {
             return;
         }
 
-        // 3. 在线状态：检查是否有在途批次等待 ACK（超时 5 秒则清表触发重传）
         {
             std::lock_guard<std::mutex> lock(sync_mutex);
             if (!in_flight.empty()) {
@@ -328,7 +333,6 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 4. 在途为空且本地库有待发数据：按 id ASC 严格 FIFO 取出下一批
         const size_t pending = offline_store.count();
         if (pending == 0) {
             return;
@@ -349,7 +353,6 @@ int main(int argc, char* argv[]) {
         for (size_t i = 0; i < batch.size(); ++i) {
             const uint16_t seq = tcp_client->next_seq();
             {
-                // 必须在 send_frame 之前登记，防止极速局域网 ACK 先于插入到达
                 std::lock_guard<std::mutex> lock(sync_mutex);
                 in_flight[seq] = batch[i].id;
                 batch_sent_ms = now_ms;
@@ -362,12 +365,22 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    // 线程 1：采集生产者
+    // 线程 1：采集生产者（I2C + SPI + 非阻塞合入最新 Modbus 快照）
     std::thread collector_thread([&]() {
         GW_LOG_INFO("collector_thread started (%dms interval)", cfg.sample_interval_ms);
         gw::TelemetryFrame frame;
         while (g_running.load()) {
-            if (hal->read_sensors(frame)) {
+            const bool local_ok = hal->read_sensors(frame);
+            const gw::ModbusSnapshot mb = modbus_collector.latest();
+            if (mb.valid) {
+                frame.modbus_temp_c = mb.temp_c;
+                frame.modbus_volt_v = mb.volt_v;
+                frame.valid_mask |= gw::TELEMETRY_VALID_MODBUS;
+            } else {
+                frame.modbus_temp_c = 0.0f;
+                frame.modbus_volt_v = 0.0f;
+            }
+            if (local_ok || mb.valid) {
                 ring_buf.push(frame);
             } else {
                 GW_LOG_WARN("read_sensors returned no valid data");
@@ -390,7 +403,7 @@ int main(int argc, char* argv[]) {
             bool pressed = false;
             int ret = hal->wait_key_event(200, pressed);
             if (ret > 0 && pressed) {
-                remote_beep_override.store(-1);  // 按键消音优先级最高
+                remote_beep_override.store(-1);
                 gw::AlarmDecision d = rule_engine.mute_alarm();
                 apply_alarm(d.led_on, d.beep_on);
                 GW_LOG_INFO("KEY0 PRESSED -> %s (led=%d beep=%d)", d.reason.c_str(),
@@ -419,18 +432,17 @@ int main(int argc, char* argv[]) {
             apply_alarm(d.led_on, d.beep_on);
 
             if (d.active && d.state_changed) {
-                GW_LOG_WARN("ALARM TRIGGERED: %s | ALS=%u PS=%u Acc=(%.2f,%.2f,%.2f)g",
-                            d.reason.c_str(), frame.als, frame.ps, frame.accel_x_g, frame.accel_y_g,
-                            frame.accel_z_g);
+                GW_LOG_WARN("ALARM TRIGGERED: %s | ALS=%u PS=%u PLC=(%.1fC,%.1fV)",
+                            d.reason.c_str(), frame.als, frame.ps, frame.modbus_temp_c,
+                            frame.modbus_volt_v);
                 if (tcp_client) {
                     offline_store.push(gw::kCmdAlarm, frame.timestamp_ms, d.reason);
                 }
             } else if (!d.active && d.state_changed) {
-                GW_LOG_INFO("ALARM CLEARED: sensors back to normal (ALS=%u PS=%u)", frame.als,
-                            frame.ps);
+                GW_LOG_INFO("ALARM CLEARED: sensors back to normal (ALS=%u PS=%u PLC=%.1fC)",
+                            frame.als, frame.ps, frame.modbus_temp_c);
             }
 
-            // 每 5 帧（1 秒）将遥测帧写入 WAL 发件箱，并由 pump_offline_sync 按序可靠发送
             if (processed % 5 == 0) {
                 if (tcp_client) {
                     ++report_id;
@@ -441,14 +453,12 @@ int main(int argc, char* argv[]) {
 
                 const bool online = tcp_client && tcp_client->is_connected();
                 GW_LOG_INFO(
-                    "telemetry rid=%llu #%u ALS=%u PS=%u Acc=(%.2f,%.2f,%.2f)g T=%.1fC "
-                    "alarm=%d(muted=%d) net=%s db_pending=%zu rb=%zu",
-                    static_cast<unsigned long long>(report_id), frame.seq, frame.als, frame.ps,
-                    frame.accel_x_g, frame.accel_y_g, frame.accel_z_g, frame.temp_c,
-                    d.active ? 1 : 0, d.muted ? 1 : 0, online ? "ONLINE" : "OFFLINE",
-                    offline_store.count(), ring_buf.size());
+                    "telemetry rid=%llu mask=0x%x ALS=%u PS=%u T=%.1fC PLC=(%.1fC,%.1fV) "
+                    "alarm=%d net=%s db=%zu",
+                    static_cast<unsigned long long>(report_id), frame.valid_mask, frame.als,
+                    frame.ps, frame.temp_c, frame.modbus_temp_c, frame.modbus_volt_v,
+                    d.active ? 1 : 0, online ? "ONLINE" : "OFFLINE", offline_store.count());
             } else {
-                // 非整秒滴答也持续推进补传队列（联网恢复时每秒最高可补传 ~80 帧）
                 pump_offline_sync();
             }
         }
@@ -472,6 +482,7 @@ int main(int argc, char* argv[]) {
 
     GW_LOG_INFO("shutdown signal received, joining worker threads...");
     ring_buf.stop();
+    modbus_collector.stop();
     collector_thread.join();
     event_thread.join();
     business_thread.join();
@@ -479,7 +490,6 @@ int main(int argc, char* argv[]) {
         tcp_client->stop();
     }
 
-    // 停掉网络线程后再刷完最后一批已收到的 ACK，并做 WAL Checkpoint 后干净关闭
     if (!acked_ids.empty()) {
         offline_store.remove_batch(acked_ids);
         acked_ids.clear();

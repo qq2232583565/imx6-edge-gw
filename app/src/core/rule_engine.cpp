@@ -59,6 +59,11 @@ bool load_gateway_config(const std::string& path, GatewayConfig& cfg) {
             if (v > 0.05f && v < 16.0f) {
                 cfg.accel_delta_threshold_g = v;
             }
+        } else if (key == "modbus_temp_high_c") {
+            float v = static_cast<float>(std::atof(val.c_str()));
+            if (v > -40.0f && v < 300.0f) {
+                cfg.modbus_temp_high_c = v;
+            }
         } else if (key == "sample_interval_ms") {
             int v = std::atoi(val.c_str());
             if (v >= 20 && v <= 10000) {
@@ -83,6 +88,27 @@ bool load_gateway_config(const std::string& path, GatewayConfig& cfg) {
             long v = std::atol(val.c_str());
             if (v > 0) {
                 cfg.offline_max_rows = static_cast<size_t>(v);
+            }
+        } else if (key == "modbus_mode") {
+            cfg.modbus_mode = val;
+        } else if (key == "modbus_host") {
+            cfg.modbus_host = val;
+        } else if (key == "modbus_port") {
+            int v = std::atoi(val.c_str());
+            if (v > 0 && v <= 65535) {
+                cfg.modbus_port = v;
+            }
+        } else if (key == "modbus_rtu_dev") {
+            cfg.modbus_rtu_dev = val;
+        } else if (key == "modbus_baud") {
+            int v = std::atoi(val.c_str());
+            if (v > 0) {
+                cfg.modbus_baud = v;
+            }
+        } else if (key == "modbus_slave_id") {
+            int v = std::atoi(val.c_str());
+            if (v >= 1 && v <= 247) {
+                cfg.modbus_slave_id = v;
             }
         }
     }
@@ -119,10 +145,17 @@ AlarmDecision RuleEngine::evaluate(const TelemetryFrame& frame) {
         }
     }
 
+    if (frame.valid_mask & TELEMETRY_VALID_MODBUS) {
+        if (frame.modbus_temp_c > cfg_.modbus_temp_high_c) {
+            triggered = true;
+            oss << "PLC_OVERTEMP(" << frame.modbus_temp_c << ">" << cfg_.modbus_temp_high_c
+                << "C) ";
+        }
+    }
+
     const bool prev_active = alarm_active_;
     alarm_active_ = triggered;
     if (!alarm_active_) {
-        // 告警彻底恢复正常后自动解除消音，保证下次越限可再次蜂鸣报警
         muted_ = false;
     }
 
