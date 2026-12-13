@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "crash_handler.h"
 #include "hal.h"
 #include "logger.h"
 #include "modbus_collector.h"
@@ -17,6 +18,7 @@
 #include "ring_buffer.h"
 #include "rule_engine.h"
 #include "tcp_client.h"
+#include "watchdog_guard.h"
 
 #ifndef GW_VERSION
 #define GW_VERSION "0.0.0-unknown"
@@ -43,7 +45,8 @@ uint64_t steady_now_ms() {
 
 void print_usage(const char* prog_name) {
     std::cerr << "Usage: " << prog_name << " [--version|-v] [--mode] [--config <path>]"
-              << " [--server <ip>] [--port <num>] [--db <path>] [--duration <sec>] [--help|-h]\n";
+              << " [--server <ip>] [--port <num>] [--db <path>] [--duration <sec>]"
+              << " [--watchdog|--no-watchdog] [--test-crash] [--help|-h]\n";
 }
 
 const char* build_mode_name() {
@@ -98,7 +101,9 @@ int main(int argc, char* argv[]) {
     std::string cli_server;
     std::string cli_db;
     int cli_port = -1;
+    int cli_wdt = -1;
     int duration_sec = 0;
+    bool test_crash = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg(argv[i]);
@@ -113,6 +118,18 @@ int main(int argc, char* argv[]) {
         if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
+        }
+        if (arg == "--watchdog") {
+            cli_wdt = 1;
+            continue;
+        }
+        if (arg == "--no-watchdog") {
+            cli_wdt = 0;
+            continue;
+        }
+        if (arg == "--test-crash") {
+            test_crash = true;
+            continue;
         }
         if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
@@ -158,16 +175,28 @@ int main(int argc, char* argv[]) {
     if (!cli_db.empty()) {
         cfg.offline_db = cli_db;
     }
+    if (cli_wdt >= 0) {
+        cfg.watchdog_enabled = (cli_wdt != 0);
+    }
+
+    // 1. 第一时间安装异步信号安全崩溃捕获器
+    gw::install_crash_handlers(cfg.crash_log_file);
+    if (test_crash) {
+        std::cerr << "[TEST] triggering intentional SIGSEGV, crash log -> " << cfg.crash_log_file
+                  << "\n";
+        gw::trigger_intentional_segfault();
+        return 0;
+    }
 
     gw::Logger::instance().init(cfg.log_file, parse_log_level(cfg.log_level), true);
 
     GW_LOG_INFO("starting imx6-edge-gw v%s mode=%s arch=%s", GW_VERSION, build_mode_name(),
                 arch_name());
     GW_LOG_INFO(
-        "config: als_low=%u ps_high=%u plc_temp=%.1fC interval=%dms server=%s:%u modbus=%s(%s:%d)",
+        "config: als_low=%u ps_high=%u plc_temp=%.1fC interval=%dms server=%s:%u modbus=%s wdt=%s",
         cfg.als_low_threshold, cfg.ps_high_threshold, cfg.modbus_temp_high_c,
         cfg.sample_interval_ms, cfg.server_host.c_str(), cfg.server_port, cfg.modbus_mode.c_str(),
-        cfg.modbus_host.c_str(), cfg.modbus_port);
+        cfg.watchdog_enabled ? "ON" : "OFF");
 
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, handle_signal);
@@ -190,7 +219,6 @@ int main(int argc, char* argv[]) {
     GW_LOG_INFO("OfflineStore opened: %s (mode=%s, pending=%zu)", cfg.offline_db.c_str(),
                 offline_store.journal_mode().c_str(), offline_store.count());
 
-    // 线程 5：南向 Modbus 独立采集线程（故障隔离，不影响 I2C/SPI）
     gw::ModbusConfig mb_cfg;
     mb_cfg.mode = cfg.modbus_mode;
     mb_cfg.host = cfg.modbus_host;
@@ -211,6 +239,10 @@ int main(int argc, char* argv[]) {
     std::vector<int64_t> acked_ids;
     uint64_t batch_sent_ms = 0;
 
+    // 关键线程健康心跳计数（交由 WatchdogGuard 周期核验）
+    std::atomic<uint64_t> collector_hb(0);
+    std::atomic<uint64_t> business_hb(0);
+
     std::atomic<int> remote_led_override(-1);
     std::atomic<int> remote_beep_override(-1);
 
@@ -223,7 +255,6 @@ int main(int argc, char* argv[]) {
         hal->set_alarm(final_led, final_beep);
     };
 
-    // 线程 4：epoll 非阻塞 TCP 网络引擎
     std::unique_ptr<gw::EpollTcpClient> tcp_client;
     if (cfg.server_port > 0) {
         tcp_client.reset(new gw::EpollTcpClient(cfg.server_host, cfg.server_port));
@@ -365,7 +396,7 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    // 线程 1：采集生产者（I2C + SPI + 非阻塞合入最新 Modbus 快照）
+    // 线程 1：采集生产者
     std::thread collector_thread([&]() {
         GW_LOG_INFO("collector_thread started (%dms interval)", cfg.sample_interval_ms);
         gw::TelemetryFrame frame;
@@ -385,6 +416,7 @@ int main(int argc, char* argv[]) {
             } else {
                 GW_LOG_WARN("read_sensors returned no valid data");
             }
+            collector_hb.fetch_add(1);
             int slept = 0;
             while (g_running.load() && slept < cfg.sample_interval_ms) {
                 const int step =
@@ -422,12 +454,14 @@ int main(int argc, char* argv[]) {
         while (true) {
             if (!ring_buf.pop(frame, 200)) {
                 pump_offline_sync();
+                business_hb.fetch_add(1);
                 if (ring_buf.is_stopped()) {
                     break;
                 }
                 continue;
             }
             ++processed;
+            business_hb.fetch_add(1);
             gw::AlarmDecision d = rule_engine.evaluate(frame);
             apply_alarm(d.led_on, d.beep_on);
 
@@ -466,6 +500,15 @@ int main(int argc, char* argv[]) {
                     static_cast<unsigned long long>(processed));
     });
 
+    // 线程 6：健康门控硬件看门狗（板端开启 /dev/watchdog，x86 自动走软件监测模式）
+    std::unique_ptr<gw::WatchdogGuard> watchdog;
+    if (cfg.watchdog_enabled) {
+        const bool hw_wdt = (GW_ENABLE_MOCK == 0);
+        watchdog.reset(new gw::WatchdogGuard("/dev/watchdog", cfg.watchdog_timeout_sec, hw_wdt,
+                                             &collector_hb, &business_hb));
+        watchdog->start(3000);
+    }
+
     const auto start_tp = std::chrono::steady_clock::now();
     while (g_running.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -481,6 +524,10 @@ int main(int argc, char* argv[]) {
     }
 
     GW_LOG_INFO("shutdown signal received, joining worker threads...");
+    // 优雅退出时第一时间通过 Magic Close ('V') 停止用户态看门狗，防止退出过程触发误复位
+    if (watchdog) {
+        watchdog->stop();
+    }
     ring_buf.stop();
     modbus_collector.stop();
     collector_thread.join();

@@ -31,6 +31,11 @@ struct GatewayConfig {
     int modbus_baud;
     int modbus_slave_id;
 
+    // 可靠性：硬件看门狗与崩溃堆栈日志
+    bool watchdog_enabled;
+    int watchdog_timeout_sec;
+    std::string crash_log_file;
+
     GatewayConfig()
         : als_low_threshold(80),
           ps_high_threshold(200),
@@ -48,7 +53,10 @@ struct GatewayConfig {
           modbus_port(1502),
           modbus_rtu_dev("/dev/ttymxc2"),
           modbus_baud(9600),
-          modbus_slave_id(1) {}
+          modbus_slave_id(1),
+          watchdog_enabled(false),
+          watchdog_timeout_sec(15),
+          crash_log_file("/tmp/imx6-edge-gw-crash.log") {}
 };
 
 bool load_gateway_config(const std::string& path, GatewayConfig& cfg);
