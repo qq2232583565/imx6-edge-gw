@@ -1,6 +1,7 @@
 #ifndef IMX6_EDGE_GW_RULE_ENGINE_H_
 #define IMX6_EDGE_GW_RULE_ENGINE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -18,6 +19,8 @@ struct GatewayConfig {
     std::string log_level;
     std::string server_host;  // 北向 TCP 服务端 IP（默认 192.168.5.12）
     uint16_t server_port;     // 北向 TCP 端口（默认 9000，设为 0 禁用网络）
+    std::string offline_db;   // SQLite3 WAL 离线缓存数据库路径
+    size_t offline_max_rows;  // 离线缓存最大条数上限（默认 50000）
 
     GatewayConfig()
         : als_low_threshold(80),
@@ -27,7 +30,9 @@ struct GatewayConfig {
           log_file("/tmp/imx6-edge-gw.log"),
           log_level("INFO"),
           server_host("192.168.5.12"),
-          server_port(9000) {}
+          server_port(9000),
+          offline_db("/tmp/imx6-edge-gw-cache.db"),
+          offline_max_rows(50000) {}
 };
 
 // 从轻量 key=value 配置文件加载参数（允许 # 注释与空行）
