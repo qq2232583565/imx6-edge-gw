@@ -68,19 +68,26 @@ bool load_gateway_config(const std::string& path, GatewayConfig& cfg) {
             cfg.log_file = val;
         } else if (key == "log_level") {
             cfg.log_level = val;
+        } else if (key == "server_host") {
+            cfg.server_host = val;
+        } else if (key == "server_port") {
+            int v = std::atoi(val.c_str());
+            if (v >= 0 && v <= 65535) {
+                cfg.server_port = static_cast<uint16_t>(v);
+            }
+        } else if (key == "offline_db") {
+            if (!val.empty()) {
+                cfg.offline_db = val;
+            }
+        } else if (key == "offline_max_rows") {
+            long v = std::atol(val.c_str());
+            if (v > 0) {
+                cfg.offline_max_rows = static_cast<size_t>(v);
+            }
         }
-    else if (key == "server_host") {
-        cfg.server_host = val;
     }
-    else if (key == "server_port") {
-        int v = std::atoi(val.c_str());
-        if (v >= 0 && v <= 65535) {
-            cfg.server_port = static_cast<uint16_t>(v);
-        }
-    }
+    return true;
 }
-return true;
-}  // namespace gw
 
 RuleEngine::RuleEngine(const GatewayConfig& cfg) : cfg_(cfg), alarm_active_(false), muted_(false) {}
 

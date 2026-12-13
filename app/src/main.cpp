@@ -7,9 +7,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include "hal.h"
 #include "logger.h"
+#include "offline_store.h"
 #include "ring_buffer.h"
 #include "rule_engine.h"
 #include "tcp_client.h"
@@ -31,9 +34,15 @@ void handle_signal(int sig) {
     g_running.store(false);
 }
 
+uint64_t steady_now_ms() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
 void print_usage(const char* prog_name) {
     std::cerr << "Usage: " << prog_name << " [--version|-v] [--mode] [--config <path>]"
-              << " [--server <ip>] [--port <num>] [--duration <sec>] [--help|-h]\n";
+              << " [--server <ip>] [--port <num>] [--db <path>] [--duration <sec>] [--help|-h]\n";
 }
 
 const char* build_mode_name() {
@@ -67,13 +76,16 @@ gw::LogLevel parse_log_level(const std::string& level_str) {
     return gw::LogLevel::kInfo;
 }
 
-std::string format_telemetry_json(const gw::TelemetryFrame& f, const gw::AlarmDecision& d) {
-    char buf[256];
+std::string format_telemetry_json(uint64_t rid, const gw::TelemetryFrame& f,
+                                  const gw::AlarmDecision& d) {
+    char buf[288];
     std::snprintf(buf, sizeof(buf),
-                  "{\"seq\":%u,\"ts\":%llu,\"mask\":%u,\"als\":%u,\"ps\":%u,\"ir\":%u,"
-                  "\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"temp\":%.1f,\"alarm\":%d,\"muted\":%d}",
-                  f.seq, static_cast<unsigned long long>(f.timestamp_ms), f.valid_mask, f.als, f.ps,
-                  f.ir, f.accel_x_g, f.accel_y_g, f.accel_z_g, f.temp_c, d.active ? 1 : 0,
+                  "{\"rid\":%llu,\"seq\":%u,\"ts\":%llu,\"mask\":%u,\"als\":%u,\"ps\":%u,"
+                  "\"ir\":%u,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"temp\":%.1f,"
+                  "\"alarm\":%d,\"muted\":%d}",
+                  static_cast<unsigned long long>(rid), f.seq,
+                  static_cast<unsigned long long>(f.timestamp_ms), f.valid_mask, f.als, f.ps, f.ir,
+                  f.accel_x_g, f.accel_y_g, f.accel_z_g, f.temp_c, d.active ? 1 : 0,
                   d.muted ? 1 : 0);
     return std::string(buf);
 }
@@ -83,6 +95,7 @@ std::string format_telemetry_json(const gw::TelemetryFrame& f, const gw::AlarmDe
 int main(int argc, char* argv[]) {
     std::string config_path;
     std::string cli_server;
+    std::string cli_db;
     int cli_port = -1;
     int duration_sec = 0;
 
@@ -112,6 +125,10 @@ int main(int argc, char* argv[]) {
             cli_port = std::atoi(argv[++i]);
             continue;
         }
+        if (arg == "--db" && i + 1 < argc) {
+            cli_db = argv[++i];
+            continue;
+        }
         if (arg == "--duration" && i + 1 < argc) {
             duration_sec = std::atoi(argv[++i]);
             if (duration_sec < 0) {
@@ -137,14 +154,19 @@ int main(int argc, char* argv[]) {
     if (cli_port >= 0 && cli_port <= 65535) {
         cfg.server_port = static_cast<uint16_t>(cli_port);
     }
+    if (!cli_db.empty()) {
+        cfg.offline_db = cli_db;
+    }
 
     gw::Logger::instance().init(cfg.log_file, parse_log_level(cfg.log_level), true);
 
     GW_LOG_INFO("starting imx6-edge-gw v%s mode=%s arch=%s", GW_VERSION, build_mode_name(),
                 arch_name());
-    GW_LOG_INFO("thresholds: als_low=%u ps_high=%u accel_delta=%.2fg interval=%dms server=%s:%u",
-                cfg.als_low_threshold, cfg.ps_high_threshold, cfg.accel_delta_threshold_g,
-                cfg.sample_interval_ms, cfg.server_host.c_str(), cfg.server_port);
+    GW_LOG_INFO(
+        "config: als_low=%u ps_high=%u accel_delta=%.2fg interval=%dms server=%s:%u db=%s(max=%zu)",
+        cfg.als_low_threshold, cfg.ps_high_threshold, cfg.accel_delta_threshold_g,
+        cfg.sample_interval_ms, cfg.server_host.c_str(), cfg.server_port, cfg.offline_db.c_str(),
+        cfg.offline_max_rows);
 
     // 关键：忽略 SIGPIPE，防止服务端突然断开时写 Socket 杀掉整个网关进程
     std::signal(SIGPIPE, SIG_IGN);
@@ -158,9 +180,26 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // 初始化 SQLite3 WAL 离线持久化缓存引擎
+    gw::OfflineStore offline_store;
+    if (!offline_store.open(cfg.offline_db, cfg.offline_max_rows)) {
+        GW_LOG_ERROR("OfflineStore open(%s) failed", cfg.offline_db.c_str());
+        hal->shutdown();
+        gw::Logger::instance().shutdown();
+        return 1;
+    }
+    GW_LOG_INFO("OfflineStore opened: %s (mode=%s, pending=%zu)", cfg.offline_db.c_str(),
+                offline_store.journal_mode().c_str(), offline_store.count());
+
     gw::RingBuffer<gw::TelemetryFrame> ring_buf(256, true);
     gw::RuleEngine rule_engine(cfg);
     std::mutex alarm_io_mutex;
+
+    // 统一 WAL 发件箱状态：in_flight 记录已发待确认的 (tcp_seq -> sqlite_row_id)
+    std::mutex sync_mutex;
+    std::unordered_map<uint16_t, int64_t> in_flight;
+    std::vector<int64_t> acked_ids;
+    uint64_t batch_sent_ms = 0;
 
     // 远程手动覆盖模式（-1=自动规则控制, 0=强制关, 1=强制开）
     std::atomic<int> remote_led_override(-1);
@@ -179,7 +218,15 @@ int main(int argc, char* argv[]) {
     std::unique_ptr<gw::EpollTcpClient> tcp_client;
     if (cfg.server_port > 0) {
         tcp_client.reset(new gw::EpollTcpClient(cfg.server_host, cfg.server_port));
-        tcp_client->set_ack_callback([](uint8_t orig_cmd, uint16_t seq) {
+        tcp_client->set_ack_callback([&](uint8_t orig_cmd, uint16_t seq) {
+            if (orig_cmd == gw::kCmdTelemetry || orig_cmd == gw::kCmdAlarm) {
+                std::lock_guard<std::mutex> lock(sync_mutex);
+                auto it = in_flight.find(seq);
+                if (it != in_flight.end()) {
+                    acked_ids.push_back(it->second);
+                    in_flight.erase(it);
+                }
+            }
             GW_LOG_DEBUG("RX ACK orig_cmd=0x%02x seq=%u", orig_cmd, seq);
         });
         tcp_client->set_remote_ctrl_callback([&](uint16_t seq, const std::string& payload) {
@@ -242,6 +289,79 @@ int main(int argc, char* argv[]) {
         tcp_client->start();
     }
 
+    // 统一续传调度：先删已 ACK 记录；联网且无在途批次时按严格 FIFO 取最多 16 条下发
+    auto pump_offline_sync = [&]() {
+        if (!tcp_client) {
+            return;
+        }
+
+        // 1. 将已确认 ACK 的记录批量事务删除
+        std::vector<int64_t> to_delete;
+        {
+            std::lock_guard<std::mutex> lock(sync_mutex);
+            to_delete.swap(acked_ids);
+        }
+        if (!to_delete.empty()) {
+            offline_store.remove_batch(to_delete);
+        }
+
+        // 2. 离线状态：清空在途映射，保留未 ACK 记录在 SQLite 中等重连补传
+        if (!tcp_client->is_connected()) {
+            std::lock_guard<std::mutex> lock(sync_mutex);
+            if (!in_flight.empty()) {
+                in_flight.clear();
+            }
+            return;
+        }
+
+        // 3. 在线状态：检查是否有在途批次等待 ACK（超时 5 秒则清表触发重传）
+        {
+            std::lock_guard<std::mutex> lock(sync_mutex);
+            if (!in_flight.empty()) {
+                if (steady_now_ms() - batch_sent_ms > 5000) {
+                    GW_LOG_WARN("ACK timeout for %zu in-flight frames, retrying from SQLite",
+                                in_flight.size());
+                    in_flight.clear();
+                } else {
+                    return;
+                }
+            }
+        }
+
+        // 4. 在途为空且本地库有待发数据：按 id ASC 严格 FIFO 取出下一批
+        const size_t pending = offline_store.count();
+        if (pending == 0) {
+            return;
+        }
+
+        constexpr size_t kResumeBatchSize = 16;
+        auto batch = offline_store.fetch_oldest(kResumeBatchSize);
+        if (batch.empty()) {
+            return;
+        }
+
+        if (batch.size() > 1) {
+            GW_LOG_INFO("resuming %zu cached frames from SQLite (total_pending=%zu)", batch.size(),
+                        pending);
+        }
+
+        const uint64_t now_ms = steady_now_ms();
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const uint16_t seq = tcp_client->next_seq();
+            {
+                // 必须在 send_frame 之前登记，防止极速局域网 ACK 先于插入到达
+                std::lock_guard<std::mutex> lock(sync_mutex);
+                in_flight[seq] = batch[i].id;
+                batch_sent_ms = now_ms;
+            }
+            if (!tcp_client->send_frame(batch[i].cmd, seq, batch[i].payload)) {
+                std::lock_guard<std::mutex> lock(sync_mutex);
+                in_flight.erase(seq);
+                break;
+            }
+        }
+    };
+
     // 线程 1：采集生产者
     std::thread collector_thread([&]() {
         GW_LOG_INFO("collector_thread started (%dms interval)", cfg.sample_interval_ms);
@@ -280,13 +400,15 @@ int main(int argc, char* argv[]) {
         GW_LOG_INFO("event_thread exited");
     });
 
-    // 线程 3：规则告警与北向网络上报调度
+    // 线程 3：规则告警、SQLite WAL 落盘与北向续传调度
     std::thread business_thread([&]() {
         GW_LOG_INFO("business_thread started");
         gw::TelemetryFrame frame;
         uint64_t processed = 0;
+        uint64_t report_id = 0;
         while (true) {
             if (!ring_buf.pop(frame, 200)) {
+                pump_offline_sync();
                 if (ring_buf.is_stopped()) {
                     break;
                 }
@@ -301,26 +423,33 @@ int main(int argc, char* argv[]) {
                             d.reason.c_str(), frame.als, frame.ps, frame.accel_x_g, frame.accel_y_g,
                             frame.accel_z_g);
                 if (tcp_client) {
-                    tcp_client->send_frame(gw::kCmdAlarm, tcp_client->next_seq(), d.reason);
+                    offline_store.push(gw::kCmdAlarm, frame.timestamp_ms, d.reason);
                 }
             } else if (!d.active && d.state_changed) {
                 GW_LOG_INFO("ALARM CLEARED: sensors back to normal (ALS=%u PS=%u)", frame.als,
                             frame.ps);
             }
 
-            // 每 5 帧（1 秒）上报一次遥测二进制帧并打印本地摘要
+            // 每 5 帧（1 秒）将遥测帧写入 WAL 发件箱，并由 pump_offline_sync 按序可靠发送
             if (processed % 5 == 0) {
-                const bool online = tcp_client && tcp_client->is_connected();
-                if (online) {
-                    tcp_client->send_frame(gw::kCmdTelemetry, tcp_client->next_seq(),
-                                           format_telemetry_json(frame, d));
+                if (tcp_client) {
+                    ++report_id;
+                    offline_store.push(gw::kCmdTelemetry, frame.timestamp_ms,
+                                       format_telemetry_json(report_id, frame, d));
                 }
+                pump_offline_sync();
+
+                const bool online = tcp_client && tcp_client->is_connected();
                 GW_LOG_INFO(
-                    "telemetry #%u ALS=%u PS=%u Acc=(%.2f,%.2f,%.2f)g T=%.1fC "
-                    "alarm=%d(muted=%d) net=%s rb=%zu",
-                    frame.seq, frame.als, frame.ps, frame.accel_x_g, frame.accel_y_g,
-                    frame.accel_z_g, frame.temp_c, d.active ? 1 : 0, d.muted ? 1 : 0,
-                    online ? "ONLINE" : "OFFLINE", ring_buf.size());
+                    "telemetry rid=%llu #%u ALS=%u PS=%u Acc=(%.2f,%.2f,%.2f)g T=%.1fC "
+                    "alarm=%d(muted=%d) net=%s db_pending=%zu rb=%zu",
+                    static_cast<unsigned long long>(report_id), frame.seq, frame.als, frame.ps,
+                    frame.accel_x_g, frame.accel_y_g, frame.accel_z_g, frame.temp_c,
+                    d.active ? 1 : 0, d.muted ? 1 : 0, online ? "ONLINE" : "OFFLINE",
+                    offline_store.count(), ring_buf.size());
+            } else {
+                // 非整秒滴答也持续推进补传队列（联网恢复时每秒最高可补传 ~80 帧）
+                pump_offline_sync();
             }
         }
         GW_LOG_INFO("business_thread exited (processed=%llu)",
@@ -349,6 +478,16 @@ int main(int argc, char* argv[]) {
     if (tcp_client) {
         tcp_client->stop();
     }
+
+    // 停掉网络线程后再刷完最后一批已收到的 ACK，并做 WAL Checkpoint 后干净关闭
+    if (!acked_ids.empty()) {
+        offline_store.remove_batch(acked_ids);
+        acked_ids.clear();
+    }
+    GW_LOG_INFO("OfflineStore closing (remaining_pending=%zu, evicted=%llu)", offline_store.count(),
+                static_cast<unsigned long long>(offline_store.evicted_count()));
+    offline_store.checkpoint();
+    offline_store.close();
 
     hal->shutdown();
     GW_LOG_INFO("imx6-edge-gw exited cleanly");
