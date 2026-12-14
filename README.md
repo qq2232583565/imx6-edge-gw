@@ -125,6 +125,7 @@ scripts/deploy_nfs.sh
 - [x] **v0.3 网络引擎与自定义协议**（`v0.3.0`）：大端二进制协议（粘包/半包/脏字节/CRC16）+ `epoll` 非阻塞引擎 + PC 远程监控（`tcpdump` RTT 0.41ms）
 - [x] **v0.4 工业总线与断网续传**（`v0.4.0`）：SQLite3 WAL 统一发件箱拔网线跨重启 68 帧续传 + 交叉编译 `libmodbus` RTU/TCP 双模采集与故障隔离
 - [x] **v0.5 商用加固与性能基准**（`v0.5.0`）：健康门控看门狗 + 异步信号安全 `SIGSEGV` ARM 5 层栈回溯 + `kill -9` 2s 自愈 + [docs/BENCHMARK.md](docs/BENCHMARK.md)
+- [x] **v1.0 工业触摸屏 HMI 看板**（`v1.0.0`）：Unix Domain Socket IPC 前后端解耦（Valgrind 0 泄漏）+ LVGL 8.3.11 800×480 RGB565 `/dev/fb0` 显存映射/无痕还原 + `goodix-ts` 触控启停采集与原厂首页原生集成
 
 ## 开发与提交规范
 

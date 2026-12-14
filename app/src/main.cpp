@@ -12,6 +12,7 @@
 
 #include "crash_handler.h"
 #include "hal.h"
+#include "ipc_server.h"
 #include "logger.h"
 #include "modbus_collector.h"
 #include "offline_store.h"
@@ -91,6 +92,22 @@ std::string format_telemetry_json(uint64_t rid, const gw::TelemetryFrame& f,
                   static_cast<unsigned long long>(f.timestamp_ms), f.valid_mask, f.als, f.ps, f.ir,
                   f.accel_x_g, f.accel_y_g, f.accel_z_g, f.temp_c, f.modbus_temp_c, f.modbus_volt_v,
                   d.active ? 1 : 0, d.muted ? 1 : 0);
+    return std::string(buf);
+}
+
+std::string format_ipc_status_json(const gw::TelemetryFrame& f, const gw::AlarmDecision& d,
+                                   const gw::GatewayConfig& cur_cfg, bool online, size_t db_pending,
+                                   int led_ov, int beep_ov) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"als\":%u,\"ps\":%u,\"ir\":%u,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,"
+                  "\"temp\":%.1f,\"m_temp\":%.1f,\"m_volt\":%.1f,\"als_thr\":%u,\"ps_thr\":%u,"
+                  "\"alarm\":%d,\"muted\":%d,\"reason\":\"%s\",\"net\":%d,\"db\":%zu,"
+                  "\"mask\":%u,\"led_ov\":%d,\"beep_ov\":%d}",
+                  f.als, f.ps, f.ir, f.accel_x_g, f.accel_y_g, f.accel_z_g, f.temp_c,
+                  f.modbus_temp_c, f.modbus_volt_v, cur_cfg.als_low_threshold,
+                  cur_cfg.ps_high_threshold, d.active ? 1 : 0, d.muted ? 1 : 0, d.reason.c_str(),
+                  online ? 1 : 0, db_pending, f.valid_mask, led_ov, beep_ov);
     return std::string(buf);
 }
 
@@ -179,7 +196,6 @@ int main(int argc, char* argv[]) {
         cfg.watchdog_enabled = (cli_wdt != 0);
     }
 
-    // 1. 第一时间安装异步信号安全崩溃捕获器
     gw::install_crash_handlers(cfg.crash_log_file);
     if (test_crash) {
         std::cerr << "[TEST] triggering intentional SIGSEGV, crash log -> " << cfg.crash_log_file
@@ -239,7 +255,6 @@ int main(int argc, char* argv[]) {
     std::vector<int64_t> acked_ids;
     uint64_t batch_sent_ms = 0;
 
-    // 关键线程健康心跳计数（交由 WatchdogGuard 周期核验）
     std::atomic<uint64_t> collector_hb(0);
     std::atomic<uint64_t> business_hb(0);
 
@@ -254,6 +269,78 @@ int main(int argc, char* argv[]) {
         std::lock_guard<std::mutex> lock(alarm_io_mutex);
         hal->set_alarm(final_led, final_beep);
     };
+
+    // 统一控制分发器：同时服务北向远程 TCP 指令与本地 LVGL 触摸屏 IPC 指令
+    auto dispatch_control = [&](const std::string& payload) -> std::string {
+        if (payload == "mute") {
+            remote_beep_override.store(-1);
+            gw::AlarmDecision d = rule_engine.mute_alarm();
+            apply_alarm(d.led_on, d.beep_on);
+            GW_LOG_INFO("CTRL MUTE -> %s (led=%d beep=%d)", d.reason.c_str(), d.led_on ? 1 : 0,
+                        d.beep_on ? 1 : 0);
+            return "OK";
+        }
+        const size_t eq = payload.find('=');
+        if (eq == std::string::npos) {
+            return "ERR:bad_format";
+        }
+        const std::string key = payload.substr(0, eq);
+        const std::string val = payload.substr(eq + 1);
+        if (key == "led") {
+            if (val == "1") {
+                remote_led_override.store(1);
+            } else if (val == "0") {
+                remote_led_override.store(0);
+            } else if (val == "auto") {
+                remote_led_override.store(-1);
+            } else {
+                return "ERR:bad_led_val";
+            }
+            apply_alarm(false, false);
+            return "OK";
+        }
+        if (key == "beep") {
+            if (val == "1") {
+                remote_beep_override.store(1);
+            } else if (val == "0") {
+                remote_beep_override.store(0);
+            } else if (val == "auto") {
+                remote_beep_override.store(-1);
+            } else {
+                return "ERR:bad_beep_val";
+            }
+            apply_alarm(false, false);
+            return "OK";
+        }
+        if (key == "als_low") {
+            int v = std::atoi(val.c_str());
+            if (v >= 0 && v <= 65535) {
+                gw::GatewayConfig cur = rule_engine.config();
+                cur.als_low_threshold = static_cast<uint16_t>(v);
+                rule_engine.update_config(cur);
+                GW_LOG_INFO("updated als_low_threshold=%u", cur.als_low_threshold);
+                return "OK";
+            }
+            return "ERR:range";
+        }
+        if (key == "ps_high") {
+            int v = std::atoi(val.c_str());
+            if (v >= 0 && v <= 65535) {
+                gw::GatewayConfig cur = rule_engine.config();
+                cur.ps_high_threshold = static_cast<uint16_t>(v);
+                rule_engine.update_config(cur);
+                GW_LOG_INFO("updated ps_high_threshold=%u", cur.ps_high_threshold);
+                return "OK";
+            }
+            return "ERR:range";
+        }
+        return "ERR:unknown_cmd";
+    };
+
+    // 本地 Unix Domain Socket IPC 服务端（供板载 LVGL 触摸屏 UI 进程解耦连接）
+    gw::IpcServer ipc_server("/tmp/imx6-edge-gw.sock");
+    ipc_server.set_command_callback(dispatch_control);
+    ipc_server.start();
 
     std::unique_ptr<gw::EpollTcpClient> tcp_client;
     if (cfg.server_port > 0) {
@@ -270,59 +357,7 @@ int main(int argc, char* argv[]) {
             GW_LOG_DEBUG("RX ACK orig_cmd=0x%02x seq=%u", orig_cmd, seq);
         });
         tcp_client->set_remote_ctrl_callback([&](uint16_t seq, const std::string& payload) {
-            std::string reply = "OK";
-            const size_t eq = payload.find('=');
-            if (eq == std::string::npos) {
-                reply = "ERR:bad_format";
-            } else {
-                const std::string key = payload.substr(0, eq);
-                const std::string val = payload.substr(eq + 1);
-                if (key == "led") {
-                    if (val == "1") {
-                        remote_led_override.store(1);
-                    } else if (val == "0") {
-                        remote_led_override.store(0);
-                    } else if (val == "auto") {
-                        remote_led_override.store(-1);
-                    } else {
-                        reply = "ERR:bad_led_val";
-                    }
-                    apply_alarm(false, false);
-                } else if (key == "beep") {
-                    if (val == "1") {
-                        remote_beep_override.store(1);
-                    } else if (val == "0") {
-                        remote_beep_override.store(0);
-                    } else if (val == "auto") {
-                        remote_beep_override.store(-1);
-                    } else {
-                        reply = "ERR:bad_beep_val";
-                    }
-                    apply_alarm(false, false);
-                } else if (key == "als_low") {
-                    int v = std::atoi(val.c_str());
-                    if (v >= 0 && v <= 65535) {
-                        gw::GatewayConfig cur = rule_engine.config();
-                        cur.als_low_threshold = static_cast<uint16_t>(v);
-                        rule_engine.update_config(cur);
-                        GW_LOG_INFO("remote updated als_low_threshold=%u", cur.als_low_threshold);
-                    } else {
-                        reply = "ERR:range";
-                    }
-                } else if (key == "ps_high") {
-                    int v = std::atoi(val.c_str());
-                    if (v >= 0 && v <= 65535) {
-                        gw::GatewayConfig cur = rule_engine.config();
-                        cur.ps_high_threshold = static_cast<uint16_t>(v);
-                        rule_engine.update_config(cur);
-                        GW_LOG_INFO("remote updated ps_high_threshold=%u", cur.ps_high_threshold);
-                    } else {
-                        reply = "ERR:range";
-                    }
-                } else {
-                    reply = "ERR:unknown_cmd";
-                }
-            }
+            const std::string reply = dispatch_control(payload);
             tcp_client->send_frame(static_cast<uint8_t>(gw::kCmdRemoteCtrl | gw::kProtoAckFlag),
                                    seq, reply);
         });
@@ -396,7 +431,6 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    // 线程 1：采集生产者
     std::thread collector_thread([&]() {
         GW_LOG_INFO("collector_thread started (%dms interval)", cfg.sample_interval_ms);
         gw::TelemetryFrame frame;
@@ -428,7 +462,6 @@ int main(int argc, char* argv[]) {
         GW_LOG_INFO("collector_thread exited");
     });
 
-    // 线程 2：KEY0 中断监听
     std::thread event_thread([&]() {
         GW_LOG_INFO("event_thread started (waiting for KEY0 mute)");
         while (g_running.load()) {
@@ -445,7 +478,6 @@ int main(int argc, char* argv[]) {
         GW_LOG_INFO("event_thread exited");
     });
 
-    // 线程 3：规则告警、SQLite WAL 落盘与北向续传调度
     std::thread business_thread([&]() {
         GW_LOG_INFO("business_thread started");
         gw::TelemetryFrame frame;
@@ -477,6 +509,15 @@ int main(int argc, char* argv[]) {
                             frame.als, frame.ps, frame.modbus_temp_c);
             }
 
+            const bool online = tcp_client && tcp_client->is_connected();
+
+            // 有本地 UI 客户端连接时，以 5Hz 推送实时状态快照（无 UI 连接时 0 开销）
+            if (ipc_server.client_count() > 0) {
+                ipc_server.broadcast(format_ipc_status_json(
+                    frame, d, rule_engine.config(), online, offline_store.count(),
+                    remote_led_override.load(), remote_beep_override.load()));
+            }
+
             if (processed % 5 == 0) {
                 if (tcp_client) {
                     ++report_id;
@@ -485,7 +526,6 @@ int main(int argc, char* argv[]) {
                 }
                 pump_offline_sync();
 
-                const bool online = tcp_client && tcp_client->is_connected();
                 GW_LOG_INFO(
                     "telemetry rid=%llu mask=0x%x ALS=%u PS=%u T=%.1fC PLC=(%.1fC,%.1fV) "
                     "alarm=%d net=%s db=%zu",
@@ -500,7 +540,6 @@ int main(int argc, char* argv[]) {
                     static_cast<unsigned long long>(processed));
     });
 
-    // 线程 6：健康门控硬件看门狗（板端开启 /dev/watchdog，x86 自动走软件监测模式）
     std::unique_ptr<gw::WatchdogGuard> watchdog;
     if (cfg.watchdog_enabled) {
         const bool hw_wdt = (GW_ENABLE_MOCK == 0);
@@ -524,7 +563,6 @@ int main(int argc, char* argv[]) {
     }
 
     GW_LOG_INFO("shutdown signal received, joining worker threads...");
-    // 优雅退出时第一时间通过 Magic Close ('V') 停止用户态看门狗，防止退出过程触发误复位
     if (watchdog) {
         watchdog->stop();
     }
@@ -533,6 +571,7 @@ int main(int argc, char* argv[]) {
     collector_thread.join();
     event_thread.join();
     business_thread.join();
+    ipc_server.stop();
     if (tcp_client) {
         tcp_client->stop();
     }

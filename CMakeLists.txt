@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.10)
 
 project(imx6-edge-gw
-    VERSION 0.5.0
+    VERSION 1.0.0
     LANGUAGES C CXX
 )
 
@@ -66,6 +66,7 @@ add_executable(imx6-edge-gw
     app/src/storage/offline_store.cpp
     app/src/collector/modbus_collector.cpp
     app/src/watchdog/watchdog_guard.cpp
+    app/src/core/ipc_server.cpp
     ${HAL_SOURCE}
 )
 
@@ -152,4 +153,41 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(test_reliability PRIVATE -Wall -Wextra -g -funwind-tables)
     target_link_libraries(test_reliability PRIVATE -rdynamic Threads::Threads)
     add_test(NAME test_reliability COMMAND test_reliability)
+endif()
+    add_executable(test_ipc_server
+        tests/test_ipc_server.cpp
+        app/src/core/logger.cpp
+        app/src/core/ipc_server.cpp
+    )
+    target_include_directories(test_ipc_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app/include)
+    target_compile_options(test_ipc_server PRIVATE -Wall -Wextra)
+    target_link_libraries(test_ipc_server PRIVATE Threads::Threads)
+    add_test(NAME test_ipc_server COMMAND test_ipc_server)
+    # === 可选编译：LVGL 8.3.11 工业触摸屏监控看板 APP (imx6-edge-gw-ui) ===
+set(LVGL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lvgl")
+if(EXISTS "${LVGL_DIR}/lvgl.h")
+    file(GLOB_RECURSE LVGL_SOURCES "${LVGL_DIR}/src/*.c")
+    add_library(lvgl_embed STATIC ${LVGL_SOURCES})
+    target_include_directories(lvgl_embed PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui
+        ${LVGL_DIR}
+    )
+    target_compile_definitions(lvgl_embed PUBLIC LV_CONF_INCLUDE_SIMPLE)
+    target_compile_options(lvgl_embed PRIVATE -O2 -std=gnu99 -w)
+
+    add_executable(imx6-edge-gw-ui
+        ui/ui_main.cpp
+        ui/fb_evdev_hal.cpp
+    )
+    target_include_directories(imx6-edge-gw-ui PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui
+        ${LVGL_DIR}
+    )
+    target_compile_options(imx6-edge-gw-ui PRIVATE -Wall -Wextra -O2)
+    target_link_libraries(imx6-edge-gw-ui PRIVATE
+        lvgl_embed
+        m
+        Threads::Threads
+    )
+    message(STATUS "  LVGL HMI UI    : ENABLED (imx6-edge-gw-ui)")
 endif()

@@ -73,4 +73,4 @@ linux-imx*/
 Thumbs.db
 # === 第三方源码自动拉取目录（通过 third_party/fetch_*.sh 获取）===
 third_party/sqlite3/
-third_party/libmodbus/
+third_party/libmodbus/third_party/lvgl/
